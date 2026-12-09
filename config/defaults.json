@@ -1,0 +1,40 @@
+{
+  "service": {
+    "name": "cone_crush_align",
+    "host": "0.0.0.0",
+    "port": 8000,
+    "db_path": "/data/crusher_ledger.sqlite3"
+  },
+  "window": {
+    "default_batch_size": 32,
+    "late_grace_ms": 5000,
+    "pad_to_multiple": false
+  },
+  "filtering": {
+    "missing_sentinels": [-999.0, -9999.0, -32768.0],
+    "min_scale_floor": 1e-6,
+    "css_range_mm": [4.0, 120.0],
+    "motor_amps_range": [0.0, 1800.0],
+    "hydro_mpa_range": [0.0, 35.0],
+    "feed_tph_range": [0.0, 5000.0]
+  },
+  "accumulation": {
+    "ewma_alpha": 0.25,
+    "learning_rate": 0.08,
+    "lr_decay": 0.985,
+    "l2_penalty": 0.005,
+    "max_grad_norm": 2.5,
+    "initial_weights": [0.35, 0.45, 0.15, 0.05],
+    "initial_bias": -0.2,
+    "initial_means": [24.0, 420.0, 8.5, 950.0],
+    "initial_variances": [16.0, 6400.0, 4.0, 22500.0]
+  },
+  "gate": {
+    "spike_z_threshold": 3.5,
+    "min_downweight": 0.2,
+    "max_corrupt_ratio": 0.35,
+    "parity_tol": 1e-9,
+    "quarantine_parity_tol": 1e-5,
+    "overload_alarm_threshold": 0.72
+  }
+}
