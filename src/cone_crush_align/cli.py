@@ -12,6 +12,7 @@ from cone_crush_align.crush_parity_cli.service import (
     verify_five_way_parity,
 )
 from cone_crush_align.http_api import make_http_server
+from cone_crush_align.shadow_trial.demo import run_shadow_canary_demo
 
 
 def run_demo(db_path: str = ":memory:") -> dict[str, object]:
@@ -56,6 +57,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Replay numerical and policy fault scenarios")
 
+    shadow_p = sub.add_parser("shadow-demo", help="Run multi-crusher shadow-trial canary cutover demo")
+    shadow_p.add_argument("--batches", type=int, default=8, help="Batches driven per crusher")
+    shadow_p.add_argument("--readings", type=int, default=240, help="Readings per batch")
+
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -85,6 +90,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcome = run_fault_replay()
         print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))
         return 0 if outcome.all_passed else 1
+
+    if args.command == "shadow-demo":
+        report = run_shadow_canary_demo(
+            batches_per_crusher=args.batches, readings_per_batch=args.readings
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "serve":
         server, coord = make_http_server(host=args.host, port=args.port, db_path=args.db)

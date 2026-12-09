@@ -14,7 +14,22 @@ ROUTES_MANIFEST = [
     {"method": "POST", "path": "/api/v1/crusher/batches", "summary": "Ingest, align, gate, and commit a crusher micro-batch"},
     {"method": "POST", "path": "/api/v1/crusher/policies/rollback", "summary": "Rollback policy checkpoint and freeze stale/retracted batches"},
     {"method": "GET", "path": "/api/v1/crusher/audit", "summary": "Recent commit ledger, frozen batches, and audit events"},
+    {"method": "POST", "path": "/api/v1/crusher/shadow/register", "summary": "Register a crusher for shadow candidate trials"},
+    {"method": "POST", "path": "/api/v1/crusher/shadow/trials", "summary": "Start a candidate parameter version shadow trial"},
+    {"method": "POST", "path": "/api/v1/crusher/shadow/batches", "summary": "Dual-compute a batch on active + candidate; receipt stays on the active version"},
+    {"method": "GET", "path": "/api/v1/crusher/shadow/trials", "summary": "List shadow trials and their canary status"},
+    {"method": "POST", "path": "/api/v1/crusher/shadow/promote", "summary": "Manually promote a candidate that passed the guards"},
+    {"method": "POST", "path": "/api/v1/crusher/shadow/abort", "summary": "Abort a shadow trial and retain the in-service version"},
+    {"method": "GET", "path": "/api/v1/crusher/shadow/audit", "summary": "Immutable evidence trail for every shadow-trial decision"},
 ]
+
+_SHADOW_POST_ROUTES = {
+    "/api/v1/crusher/shadow/register": "register",
+    "/api/v1/crusher/shadow/trials": "start",
+    "/api/v1/crusher/shadow/batches": "batch",
+    "/api/v1/crusher/shadow/promote": "promote",
+    "/api/v1/crusher/shadow/abort": "abort",
+}
 
 
 class CrusherApiRouter:
@@ -52,6 +67,43 @@ class CrusherApiRouter:
             except ValueError:
                 return 400, {"error": "validation_error", "message": "limit must be an integer"}
             return 200, self.coordinator.get_audit(limit=limit)
+
+        if upper_method == "GET" and path == "/api/v1/crusher/shadow/trials":
+            crusher_id = query.get("crusher_id", [None])[0]
+            candidate_version = query.get("candidate_version", [None])[0]
+            return self.coordinator.shadow_status(crusher_id, candidate_version)
+
+        if upper_method == "GET" and path == "/api/v1/crusher/shadow/audit":
+            raw_limit = query.get("limit", ["100"])[0]
+            try:
+                limit = max(1, min(500, int(raw_limit)))
+            except ValueError:
+                return 400, {"error": "validation_error", "message": "limit must be an integer"}
+            crusher_id = query.get("crusher_id", [None])[0]
+            return self.coordinator.shadow_audit(crusher_id, limit)
+
+        if upper_method == "POST" and path in _SHADOW_POST_ROUTES:
+            if not body_bytes:
+                payload: dict[str, Any] = {}
+            else:
+                try:
+                    decoded = json.loads(body_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    return 400, {"error": "invalid_json", "message": str(exc)}
+                if not isinstance(decoded, dict):
+                    return 400, {"error": "invalid_json", "message": "request body must be a JSON object"}
+                payload = decoded
+
+            action = _SHADOW_POST_ROUTES[path]
+            if action == "register":
+                return self.coordinator.shadow_register(payload)
+            if action == "start":
+                return self.coordinator.shadow_start(payload)
+            if action == "batch":
+                return self.coordinator.shadow_batch(payload)
+            if action == "promote":
+                return self.coordinator.shadow_promote(payload)
+            return self.coordinator.shadow_abort(payload)
 
         if upper_method == "POST" and path in {
             "/api/v1/crusher/batches",

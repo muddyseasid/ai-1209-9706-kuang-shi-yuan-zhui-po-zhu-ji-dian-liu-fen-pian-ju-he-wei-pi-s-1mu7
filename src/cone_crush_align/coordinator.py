@@ -23,6 +23,8 @@ from cone_crush_align.tramp_iron_gate.service import (
     evaluate_shard_health,
     verify_cross_batch_parity,
 )
+from cone_crush_align.shadow_trial.contracts import CandidateSpec
+from cone_crush_align.shadow_trial.service import ShadowTrialError, ShadowTrialService, readings_from_dicts
 
 
 def load_defaults_config(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -71,6 +73,10 @@ class CrusherPipelineCoordinator:
             missing_sentinels=tuple(float(x) for x in f.get("missing_sentinels", (-999.0, -9999.0, -32768.0))),
             min_scale_floor=float(f.get("min_scale_floor", 1e-6)),
         )
+        # Multi-crusher shadow-trial / canary-cutover service. It shares the
+        # filter configuration but keeps its own isolated candidate state chains
+        # and never writes through the in-service WAL ledger.
+        self.shadow = ShadowTrialService(filter_cfg=self._filter_cfg)
 
     def close(self) -> None:
         self.repo.close()
@@ -172,3 +178,110 @@ class CrusherPipelineCoordinator:
             "revision": outcome.revision, "frozen_batch_ids": list(outcome.frozen_batch_ids),
             "reason": outcome.reason, "policy_state": outcome.policy_state.to_dict(),
         }
+
+    # ------------------------------------------------------------------
+    # Shadow-trial / canary-cutover endpoints
+    # ------------------------------------------------------------------
+    def shadow_register(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        crusher_id = str(payload.get("crusher_id", "")).strip()
+        if not crusher_id:
+            return 400, {"error": "validation_error", "message": "crusher_id is required"}
+        try:
+            active = self.repo.get_policy_state()
+            self.shadow.register_crusher(crusher_id, active)
+            return 200, {"crusher_id": crusher_id, "active_version": active.policy_version}
+        except Exception as exc:  # pragma: no cover - defensive envelope
+            return 400, {"error": "shadow_register_failed", "message": str(exc)}
+
+    def shadow_start(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            spec = _candidate_from_payload(payload)
+            crusher_id = str(payload["crusher_id"]).strip()
+            if not self._crusher_known(crusher_id):
+                return 404, {"error": "not_found", "message": f"crusher {crusher_id!r} not registered"}
+            return 200, self.shadow.start_trial(crusher_id, spec)
+        except ShadowTrialError as exc:
+            return exc.status_code, {"error": "shadow_trial_error", "message": str(exc)}
+        except (KeyError, TypeError, ValueError) as exc:
+            return 400, {"error": "validation_error", "message": str(exc)}
+
+    def shadow_batch(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            crusher_id = str(payload["crusher_id"]).strip()
+            candidate_version = str(payload["candidate_version"]).strip()
+            batch_id = str(payload["batch_id"]).strip()
+            if not batch_id:
+                return 400, {"error": "validation_error", "message": "batch_id is required"}
+            readings = readings_from_dicts(payload.get("readings") or ())
+            auto_schedule = bool(payload.get("auto_schedule", True))
+            result = self.shadow.submit_trial_batch(
+                crusher_id, candidate_version, batch_id, readings, auto_schedule=auto_schedule
+            )
+            return 200, result
+        except ShadowTrialError as exc:
+            # Malformed telemetry payloads are client validation errors, not trial
+            # state conflicts; keep the 4xx status but label them consistently.
+            label = "validation_error" if exc.status_code == 400 else "shadow_trial_error"
+            return exc.status_code, {"error": label, "message": str(exc)}
+        except (KeyError, TypeError, ValueError) as exc:
+            return 400, {"error": "validation_error", "message": str(exc)}
+
+    def shadow_status(self, crusher_id: str | None, candidate_version: str | None) -> tuple[int, dict[str, Any]]:
+        try:
+            if candidate_version:
+                if not crusher_id:
+                    return 400, {"error": "validation_error", "message": "crusher_id is required with candidate_version"}
+                return 200, self.shadow.get_trial(crusher_id, candidate_version)
+            return 200, self.shadow.list_trials(crusher_id)
+        except ShadowTrialError as exc:
+            return exc.status_code, {"error": "shadow_trial_error", "message": str(exc)}
+
+    def shadow_promote(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            status = self.shadow.manual_promote(
+                str(payload["crusher_id"]), str(payload["candidate_version"]),
+                reason=str(payload.get("reason", "operator_promotion")),
+            )
+            return 200, status
+        except ShadowTrialError as exc:
+            return exc.status_code, {"error": "shadow_trial_error", "message": str(exc)}
+        except KeyError as exc:
+            return 400, {"error": "validation_error", "message": f"missing field {exc.args[0]}"}
+
+    def shadow_abort(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            status = self.shadow.abort_trial(
+                str(payload["crusher_id"]), str(payload["candidate_version"]),
+                reason=str(payload.get("reason", "operator_abort")),
+            )
+            return 200, status
+        except ShadowTrialError as exc:
+            return exc.status_code, {"error": "shadow_trial_error", "message": str(exc)}
+        except KeyError as exc:
+            return 400, {"error": "validation_error", "message": f"missing field {exc.args[0]}"}
+
+    def shadow_audit(self, crusher_id: str | None, limit: int) -> tuple[int, dict[str, Any]]:
+        return 200, self.shadow.audit_trail(crusher_id=crusher_id, limit=limit)
+
+    def _crusher_known(self, crusher_id: str) -> bool:
+        try:
+            self.shadow.store.get_active_policy(crusher_id)
+            return True
+        except KeyError:
+            return False
+
+
+def _candidate_from_payload(payload: Mapping[str, Any]) -> CandidateSpec:
+    multipliers = payload.get("scale_multipliers") or (1.0, 1.0, 1.0, 1.0)
+    return CandidateSpec(
+        candidate_version=str(payload["candidate_version"]),
+        base_version=str(payload["base_version"]),
+        learning_rate=float(payload["learning_rate"]),
+        lr_decay=float(payload.get("lr_decay", 0.985)),
+        ewma_alpha=float(payload.get("ewma_alpha", 0.25)),
+        l2_penalty=float(payload.get("l2_penalty", 0.005)),
+        max_grad_norm=float(payload.get("max_grad_norm", 2.5)),
+        min_scale_floor=float(payload.get("min_scale_floor", 1e-6)),
+        scale_multipliers=tuple(float(x) for x in multipliers),
+        description=str(payload.get("description", "")),
+    )

@@ -19,3 +19,25 @@
 - `crusher_wal_repo` 维护当前生效的 `policy_version`、`scale_version`、乐观锁 `revision`、模型权重及冻结批次集合。
 - 每次批处理执行前，`ore_pad_filter`、`crusher_canonical_red` 与 `liner_wear_accum` 共同绑定同一份不可变的策略与特征尺度快照，避免微批内部尺度漂移破坏批间等价性。
 - `tramp_iron_gate` 校验待提交提案与账本当前活动版本、修订号及冻结列表的一致性；若期间发生版本回滚或迟到分片撤回，陈旧计算结果将被标记为 `FROZEN_STALE` 并拒绝落盘。
+
+## 影子试算 / 金丝雀切换子系统（`shadow_trial`）
+
+更换给矿特征尺度或模型学习步长会让过载预警参数发生跳变。`shadow_trial` 在不触碰在用参数的前提下，让候选版本与在用版本对同一批读数各算一遍，用试算证据决定哪一版出正式回执、哪台设备何时切换。
+
+### 模块分层（单向依赖，复用既有确定性流水线）
+
+1. `contracts`：候选规格 `CandidateSpec`、过载参数 `OverloadParams`、跳变 `ParamJump`、分支结果、资源用量、预算裁决、批次回执、覆盖度、调度决策、不可变审计事件。
+2. `engine`：`derive_candidate_policy` 由在用快照派生隔离候选策略；`run_branch` 在不可变策略快照上跑「切片→探针过滤→分片健康→双双精度微批/全批累积→finalize」确定性流水线；`run_dual_trial` 独立推进两条状态链；`detect_rare_conditions` 标注少见工况；`inject_rare_regimes` 供演练/测试压缩等待时间。
+3. `budget`：`BudgetGuard` 用 `perf_counter` 与 `tracemalloc` 分别度量单版与影子版成本，维护双算/单版耗时比、峰值内存比的 EWMA 平滑值，持续超过 3 倍即裁决拒绝（预热样本与单次离群不触发）。
+4. `store`：进程内、单把可重入锁保护的多设备状态存储。在用策略对影子侧只读；每个 `(设备, 候选)` 持有独立影子状态链；`pin_version` 维护批次→版本钉选表，换版重提抛 `VersionPinConflict`；所有状态迁移追加不可变 `ShadowAuditEvent`。
+5. `scheduler`：纯函数、无 I/O 的 `CanaryScheduler`，按覆盖度/资源节省/损失质量打分，输出 `PROMOTE`/`WAIT`/`RETAIN`/`REJECT`，可确定性回放。
+6. `service`：`ShadowTrialService` 统一编排登记、双算、预算、调度、晋升与审计；正式回执恒取 ACTIVE 分支，仅在审计保护的晋升临界区内替换在用版本。
+7. `demo`：三机多批演练，分别演示自动晋升、3 倍预算拒绝保留旧版、覆盖不足保留旧版。
+
+### 关键不变量
+
+- **在用参数零污染**：影子计算只读写候选自己的状态链；活动链仅在 `_promote` 临界区内、伴随审计事件被替换。多线程并发试算由 `store` 锁与每试算独立 `BudgetGuard` 隔离。
+- **正式回执来源唯一**：晋升完成前 `official_branch` 恒为在用版本，影子分支只作为证据返回。
+- **同版整批一致性**：批次在首次提交时钉选版本；切换后的乱序/分批若换版重提即被 `409` 拒绝。同一版本、同一读数在切片/乱序/分片路径下由既有五态等价保证数值一致。
+- **三倍预算硬门控**：平滑耗时比或峰值内存比 > 3x 立即将候选置为 `REJECTED` 并保留旧版，人工晋升也无法越过该硬门控。
+- **决策可追溯**：登记、每批双算、预算超限、自动晋升/拒绝/保留、手动晋升、钉选冲突全部写入只增审计流，可经 `GET .../shadow/audit` 检索。
